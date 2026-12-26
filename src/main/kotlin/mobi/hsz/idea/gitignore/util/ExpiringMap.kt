@@ -29,6 +29,10 @@ class ExpiringMap<K, V>(private val time: Int) {
         return value
     }
 
+    fun remove(key: K) {
+        map.remove(key)
+    }
+
     fun clear() {
         map.clear()
     }

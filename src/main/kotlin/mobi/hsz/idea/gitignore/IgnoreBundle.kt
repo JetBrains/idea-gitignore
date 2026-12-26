@@ -56,6 +56,7 @@ object IgnoreBundle : AbstractBundle("messages.IgnoreBundle") {
             TerraformLanguage.INSTANCE,
             TFLanguage.INSTANCE,
             TokeiLanguage.INSTANCE,
+            UnityVcsLanguage.INSTANCE,
             UpLanguage.INSTANCE,
             VercelLanguage.INSTANCE,
             YarnLanguage.INSTANCE,
