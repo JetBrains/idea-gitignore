@@ -48,6 +48,7 @@ Introduction
 - `.terraformignore` (Terraform)
 - `.tfignore` (TF)
 - `.tokeignore` (Tokei)
+- `ignore.conf` (Unity VCS)
 - `.upignore` (Up)
 - `.vercelignore` (Vercel)
 - `.yarnignore` (Yarn)

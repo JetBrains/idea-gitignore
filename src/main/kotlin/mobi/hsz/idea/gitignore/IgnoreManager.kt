@@ -12,7 +12,9 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.*
 import com.intellij.openapi.project.DumbService.DumbModeListener
 import com.intellij.openapi.roots.ModuleRootListener
+import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.io.FileUtil
 import com.intellij.openapi.util.text.StringUtil
 import com.intellij.openapi.vcs.FileStatusManager
 import com.intellij.openapi.vcs.ProjectLevelVcsManager
@@ -22,7 +24,12 @@ import com.intellij.openapi.vcs.changes.ChangeListManager
 import com.intellij.openapi.vfs.AsyncFileListener
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.events.VFileCopyEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileCreateEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
+import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.util.Time
 import com.intellij.util.messages.MessageBusConnection
 import com.intellij.util.messages.Topic
@@ -32,6 +39,7 @@ import mobi.hsz.idea.gitignore.file.type.IgnoreFileType
 import mobi.hsz.idea.gitignore.indexing.IgnoreEntryOccurrence
 import mobi.hsz.idea.gitignore.indexing.getEntries
 import mobi.hsz.idea.gitignore.lang.IgnoreLanguage
+import mobi.hsz.idea.gitignore.lang.kind.UnityVcsLanguage
 import mobi.hsz.idea.gitignore.services.IgnoreMatcher
 import mobi.hsz.idea.gitignore.settings.IgnoreSettings
 import mobi.hsz.idea.gitignore.util.*
@@ -62,8 +70,14 @@ class IgnoreManager(private val project: Project) : DumbAware, Disposable {
 
     private val commonRunnableListeners = CommonRunnableListeners(debouncedStatusesChanged)
     private var messageBus = project.messageBus.connect(this)
+    // Directory events can evict the index while file statuses are still cached.
+    @Volatile
+    private var hasUnityRules = false
+
     private val cachedIgnoreFilesIndex = CachedConcurrentMap.create<IgnoreFileType, List<IgnoreEntryOccurrence>> {
-        getEntries(project, it)
+        val entries = getEntries(project, it)
+        if (it == UnityVcsLanguage.INSTANCE.fileType) hasUnityRules = entries.isNotEmpty()
+        entries
     }
 
     private val expiringStatusCache = ExpiringMap<VirtualFile, Boolean>(Time.SECOND)
@@ -89,32 +103,92 @@ class IgnoreManager(private val project: Project) : DumbAware, Disposable {
     private val isEnabled
         get() = settings.ignoredFileStatus
 
+    private fun isUnityProjectPath(path: String): Boolean {
+        fun overlaps(root: String) = FileUtil.isAncestor(root, path, false) || FileUtil.isAncestor(path, root, false)
+        return project.basePath?.let(::overlaps) == true ||
+            ProjectRootManager.getInstance(project).contentRoots.any { overlaps(it.path) }
+    }
+
     /** [AsyncFileListener] instance to check if file's content was changed. */
     private val asyncFileListener = object : AsyncFileListener, Disposable {
         override fun prepareChange(events: List<VFileEvent>): AsyncFileListener.ChangeApplier? {
-            if (events.isEmpty()) {
-                return null
-            }
+            val unityChange = prepareUnityChange(events)
+            if (FILE_TYPES_ASSOCIATION_QUEUE.isEmpty()) return unityChange
 
             return object : AsyncFileListener.ChangeApplier {
                 override fun afterVfsChange() {
-                    events.forEach {
-                        handleEvent(it)
+                    unityChange?.afterVfsChange()
+                    events.forEach { event ->
+                        val extension = event.file?.extension ?: return@forEach
+                        val type = FILE_TYPES_ASSOCIATION_QUEUE[extension] ?: return@forEach
+                        cachedIgnoreFilesIndex.remove(type)
+                        expiringStatusCache.clear()
+                        debouncedStatusesChanged.run()
                     }
                 }
             }
         }
 
-        private fun handleEvent(event: VFileEvent) {
-            val fileType = event.file?.extension?.let {
-                FILE_TYPES_ASSOCIATION_QUEUE[it]
-            } ?: return
-            cachedIgnoreFilesIndex.remove(fileType)
-            expiringStatusCache.clear()
-            debouncedStatusesChanged.run()
+        override fun dispose() = Unit
+    }
+
+    internal fun prepareUnityChange(events: List<VFileEvent>): AsyncFileListener.ChangeApplier? {
+        val unity = UnityVcsLanguage.INSTANCE
+        if (IgnoreBundle.ENABLED_LANGUAGES[unity.fileType] != true) return null
+
+        val movedFiles = mutableListOf<VirtualFile>()
+        var rulesChanged = false
+        var treeChanged = false
+
+        fun collect(name: String, directory: Boolean, relocating: Boolean = false, path: () -> String) {
+            if (directory) {
+                // Only moves and renames retain file identities with cached statuses.
+                if ((relocating || !treeChanged) && isUnityProjectPath(path())) {
+                    treeChanged = true
+                    if (relocating && hasUnityRules) rulesChanged = true
+                }
+            } else if (name == unity.filename && isUnityProjectPath(path())) {
+                rulesChanged = true
+            }
         }
 
-        override fun dispose() = Unit
+        for (event in events) {
+            when (event) {
+                is VFileCreateEvent -> collect(event.childName, event.isDirectory) { event.path }
+                is VFileCopyEvent -> collect(event.newChildName, event.file.isDirectory) {
+                    "${event.newParent.path}/${event.newChildName}"
+                }
+                is VFileDeleteEvent -> collect(event.file.name, event.file.isDirectory) { event.path }
+                is VFileMoveEvent -> {
+                    val file = event.file
+                    collect(file.name, file.isDirectory, relocating = true) { "${event.oldParent.path}/${file.name}" }
+                    collect(file.name, file.isDirectory, relocating = true) { "${event.newParent.path}/${file.name}" }
+                    if (!file.isDirectory) movedFiles.add(file)
+                }
+                is VFilePropertyChangeEvent -> if (event.propertyName == VirtualFile.PROP_NAME) {
+                    val file = event.file
+                    collect(event.oldValue as String, file.isDirectory, relocating = true) { file.path }
+                    collect(event.newValue as String, file.isDirectory, relocating = true) { "${file.parent.path}/${event.newValue}" }
+                    if (!file.isDirectory) movedFiles.add(file)
+                }
+                else -> event.file?.let { if (!it.isDirectory) collect(it.name, false) { it.path } }
+            }
+            if (rulesChanged) break
+        }
+        if (!rulesChanged && !treeChanged && movedFiles.isEmpty()) return null
+
+        return object : AsyncFileListener.ChangeApplier {
+            override fun afterVfsChange() {
+                // An imported subtree can introduce the first ignore.conf.
+                if (rulesChanged || treeChanged) cachedIgnoreFilesIndex.remove(unity.fileType)
+                if (rulesChanged) {
+                    expiringStatusCache.clear()
+                    debouncedStatusesChanged.run()
+                } else {
+                    movedFiles.forEach(expiringStatusCache::remove)
+                }
+            }
+        }
     }
 
     /** [IgnoreSettings] listener to watch changes in the plugin's settings. */
@@ -185,7 +259,7 @@ class IgnoreManager(private val project: Project) : DumbAware, Disposable {
             }
         }
         if (valuesCount > 0 && !ignored && !matched) {
-            file.parent.let { directory ->
+            file.parent?.let { directory ->
                 vcsRoots.forEach { vcsRoot ->
                     ProgressManager.checkCanceled()
                     if (directory == vcsRoot.path) {
